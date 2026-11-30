@@ -147,18 +147,27 @@ def remove_handler(h: logging.Handler) -> None:
     h.close()
 
 
+stage_listeners: list = []  # callables (tag, name, event: "start" | "end"); the status page shows the active stages
+
+
 @contextmanager
 def stage(name: str, tag: str = ""):
     """Log start/end + duration of a pipeline stage."""
     extra = {"stage": tag} if tag else None
     log.info("%s %s", MARK_START, name, extra=extra)
+    for listener in stage_listeners:
+        listener(tag, name, "start")
     t0 = time.monotonic()
     try:
         yield
     except Exception:
         log.error("%s failed after %s", name, fmt_dur(time.monotonic() - t0), extra=extra)
         raise
-    log.info("%s %s done in %s", MARK_DONE, name, fmt_dur(time.monotonic() - t0), extra=extra)
+    else:
+        log.info("%s %s done in %s", MARK_DONE, name, fmt_dur(time.monotonic() - t0), extra=extra)
+    finally:
+        for listener in stage_listeners:
+            listener(tag, name, "end")
 
 
 def run_streamed(cmd: list[str], tag: str, *, cwd: str | Path | None = None,

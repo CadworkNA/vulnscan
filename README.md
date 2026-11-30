@@ -74,7 +74,9 @@ checkout of a large repository takes a while (progress, size and ETA are shown);
 
 Every run writes `vulnscan_<repos>_<timestamp>.xlsx` to the mounted folder, plus an evidence folder
 `vulnscan-results/<timestamp>_<repos>/` with the full log, the SBOMs and the raw output of every scanner, so any
-finding can be traced back to the tool and database that produced it.
+finding can be traced back to the tool and database that produced it. The same folder holds the result as JSON:
+`result.json` (complete / incomplete / failed, exit code, problems, counts, coverage) and `findings.json` (every
+finding and upgrade path).
 
 | Sheet | Contents |
 |---|---|
@@ -230,6 +232,37 @@ a **"SCAN FAILED"** email instead: a scheduled scan never fails silently.
 
 <p align="center"><img src="docs/images/email.png" alt="Email summary" width="560"></p>
 
+### Status page
+
+The scheduled service also serves a read-only status page, by default on <http://127.0.0.1:8642> of the host:
+
+- **Scanner**: scanning or idle, the stage a running scan is in, the next scheduled scan;
+- **Last scan**: complete, incomplete (with every problem) or failed, the same numbers as the email, coverage per
+  engine, and the Excel report and SBOMs to download;
+- **Findings**: every finding of a scan, filtered by repository, severity, priority, KEV or text;
+- **Runs**: the last 50 scans, including one-off runs that write to the same folder.
+
+It reads the `result.json` each run leaves in its evidence folder, so it shows the same after a restart. A run
+without a readable result (interrupted, crashed, damaged file) is shown as such, never as complete, and an older
+result is never presented as the current one.
+
+For monitoring, `/healthz` answers `ok` while the scheduler is alive (the Compose health check), and `/status.json`
+has the state, the next run and the last result (`last_run.status`: `complete`, `incomplete`, `failed`,
+`interrupted` or `unreadable`).
+
+**The page has no login**, and it lists the vulnerabilities of what you ship. Compose publishes it on the host's
+loopback address only. To read it from elsewhere, put a reverse proxy with authentication and TLS in front of it,
+or publish it on a trusted network with `VULNSCAN_STATUS_PUBLISH=0.0.0.0:8642`. It only answers to `localhost`, an
+IP address or the names in `VULNSCAN_STATUS_HOSTS` (set this to the name of the proxy or host), accepts only `GET`,
+and contains no JavaScript.
+
+Outside Compose the page is off unless `VULNSCAN_STATUS_PORT` is set:
+
+```sh
+docker run -d --env-file .env -e VULNSCAN_STATUS_PORT=8642 -p 127.0.0.1:8642:8642 -v vulnscan-cache:/cache \
+  -v "$PWD:/work" ghcr.io/cadworkna/vulnscan:1 --all --schedule "0 2 * * 1"
+```
+
 ## Configuration
 
 All settings are environment variables (`--env-file .env` or the Compose `env_file`). Any secret can instead be
@@ -246,6 +279,8 @@ read from a file with the `_FILE` suffix, e.g. `SMTP_PASSWORD_FILE=/run/secrets/
 | `SMTP_SUBJECT_PREFIX` | default `[vulnscan]` |
 | `SMTP_MAX_ATTACHMENT_MB` | larger reports are not attached; the email points to the output folder (default 15) |
 | `VULNSCAN_SCHEDULE` | cron schedule used by `--scheduled` (ignored by normal runs) |
+| `VULNSCAN_STATUS_PORT` | scheduled mode only: port of the [status page](#status-page) inside the container (1024-65535; not set: no status page; Compose sets 8642) |
+| `VULNSCAN_STATUS_HOSTS` | host names the status page may be opened under, besides `localhost` and IP addresses (comma separated), e.g. the name of a reverse proxy |
 | `VULNSCAN_ACCEPTED_GAPS` | accepted coverage gaps as JSON, instead of `vulnscan-accepted-gaps.json` ([below](#accepted-coverage-gaps)) |
 | `VULNSCAN_EXCLUDE` | paths that are not shipped, as JSON, instead of `vulnscan-exclude.json` ([below](#excluded-paths)) |
 | `VULNSCAN_UPDATE_CHECK` | `0` to skip the start-up check for a newer vulnscan release (one GitHub request a day, skipped with `--offline`; it only warns, never changes the result) |
@@ -254,6 +289,7 @@ read from a file with the `_FILE` suffix, e.g. `SMTP_PASSWORD_FILE=/run/secrets/
 | `VULNSCAN_AI_MAX_UPGRADES`, `VULNSCAN_AI_MAX_TOKENS`, `VULNSCAN_AI_CONCURRENCY` | `--ai` only: upgrades analysed per run (default 100), token budget per run (default 2,000,000) and parallel model requests (default 4) |
 | `TZ` | time zone for schedules and timestamps, e.g. `America/Toronto` |
 | `VULNSCAN_TAG`, `VULNSCAN_REPORTS`, `VULNSCAN_ARGS` | Compose only: image tag, report folder on the host, arguments of the scheduled service |
+| `VULNSCAN_STATUS_PUBLISH` | Compose only: host address and port the status page is published on (default `127.0.0.1:8642`) |
 
 Disk: the cache volume holds the checkouts (the size of the repositories) plus about 2 GB of vulnerability data.
 
@@ -390,8 +426,10 @@ vulnscan/
   advisor.py   --ai: Pydantic AI extraction with quote verification, computed verdict
   report.py    Excel report        sbom.py   CycloneDX SBOM
   notify.py    email               schedule.py  cron
+  status.py    result files of a run, scheduler state, read-only status page (routes, HTTP server)
+  statuspage.py  HTML of the status page
 tests/         unit, contract (recorded scanner output) and detection tests
-fuzz/          fuzz targets for hostile input (binary analysis, extraction paths)
+fuzz/          fuzz targets for hostile input (binary analysis, extraction paths, status page requests)
 ```
 
 Tests run inside the image, against the working tree:

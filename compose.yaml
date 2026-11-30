@@ -1,6 +1,7 @@
 # vulnscan - run with Docker/Podman Compose or as a Dockhand stack.
 #
-#   Scheduled (stays up, scans on VULNSCAN_SCHEDULE, emails the report):
+#   Scheduled (stays up, scans on VULNSCAN_SCHEDULE, emails the report, status page on
+#   http://127.0.0.1:8642):
 #     docker compose up -d
 #   One-off scan (report lands in ./reports):
 #     docker compose run --rm scan --tools_2026
@@ -35,6 +36,17 @@ services:
     environment:
       TZ: ${TZ:-America/Toronto}
       VULNSCAN_SCHEDULE: ${VULNSCAN_SCHEDULE:-0 2 * * 1}
+      VULNSCAN_STATUS_PORT: 8642
+    # Status page (read-only, no login): published on the host's loopback address only. Put a reverse proxy
+    # with authentication in front of it, or widen VULNSCAN_STATUS_PUBLISH, to read it from elsewhere.
+    ports:
+      - "${VULNSCAN_STATUS_PUBLISH:-127.0.0.1:8642}:8642"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8642/healthz"]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 1m
 
   # Manual runs: `docker compose run --rm scan <arguments>` (not started by `up`).
   scan:

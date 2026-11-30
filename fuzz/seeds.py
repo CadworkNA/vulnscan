@@ -151,8 +151,21 @@ def paths_seeds() -> dict[str, bytes]:
     }.items()}
 
 
+def status_seeds() -> dict[str, bytes]:
+    """First byte: method (bits 0-1) and whether a Host header follows the target (bit 2)."""
+    run = "20260101-000000_r1"
+    return {name: bytes([flags]) + text.encode() for name, (flags, text) in {
+        "overview": (0, "/"), "findings": (0, "/findings?severity=HIGH&kev=1&q=openssl&page=2"),
+        "runs": (0, "/runs"), "run": (0, f"/runs/{run}"), "run-findings": (1, f"/runs/{run}/findings?repo=r1"),
+        "report": (0, f"/runs/{run}/report"), "sbom": (0, f"/runs/{run}/sbom/r1"),
+        "traversal": (0, "/runs/%2e%2e/%2e%2e/etc/passwd"), "sbom-traversal": (0, f"/runs/{run}/sbom/..%2F..%2Fx"),
+        "json": (0, "/status.json"), "post": (2, "/"), "host": (4, "/\nstatus.example.com:8642"),
+        "rebind": (4, "/findings?q=<script>\nevil.example"), "ipv6": (4, "/healthz\n[::1]:8642"),
+    }.items()}
+
+
 if __name__ == "__main__":
     target, out = sys.argv[1], Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
-    for name, data in {"binary": binary_seeds, "paths": paths_seeds}[target]().items():
+    for name, data in {"binary": binary_seeds, "paths": paths_seeds, "status": status_seeds}[target]().items():
         (out / f"seed-{name}").write_bytes(data)
