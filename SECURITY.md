@@ -31,6 +31,9 @@ In scope: vulnerabilities in vulnscan itself and in the published image, for exa
 - a crafted input that makes a run report **complete** although content was not scanned, defeating the fail-closed
   guarantee;
 - a vulnerable component in the image that is actually reachable through vulnscan;
+- the status page of the scheduled service: reading a file other than the reports and SBOMs of the listed runs,
+  script or markup injection through scanned content or a request, a way to change anything through it, or a run
+  shown as **complete** without a readable result. That the page has no login is documented, not a vulnerability;
 - with `--ai` (upgrade advice): sending anything beyond what the README documents (repository names, paths, file
   names, the functions our binaries import) to a registry, GitHub/GitLab or the model provider; a request to a
   host outside the allowlist; a model API key or `GITHUB_TOKEN` sent anywhere but its own service;

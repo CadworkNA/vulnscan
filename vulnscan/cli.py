@@ -23,7 +23,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, advisor, enrich, notify, report, sbom, scanners, stage, svn, update, upgrade
+from . import __version__, advisor, enrich, notify, report, sbom, scanners, stage, status, svn, update, upgrade
 from .schedule import Cron
 from .util import (
     MARK_DONE,
@@ -589,15 +589,20 @@ def host_path(p: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
+def selection_name(args) -> str:
+    """Names the selected repositories in the report file and the evidence folder of a run."""
+    name = "all" if args.all and not args.path else "+".join(args.selected)
+    return f"{len(args.selected)}-repos" if len(name) > 60 else name or "none"
+
+
 def run_once(args, repos, notes, argv) -> int:
     started = datetime.now(UTC).astimezone()
     run_id = started.strftime("%Y%m%d-%H%M%S")
-    sel_name = "all" if args.all and not args.path else "+".join(args.selected)
-    if len(sel_name) > 60:
-        sel_name = f"{len(args.selected)}-repos"
-    evidence = args.output / "vulnscan-results" / f"{run_id}_{sel_name}"
+    sel_name = selection_name(args)
+    evidence = args.output / status.RESULTS_DIR / f"{run_id}_{sel_name}"
     evidence.mkdir(parents=True, exist_ok=True)
     fh = add_logfile(evidence / "scan.log")
+    status.live.begin(evidence.name, run_id, args.selected)
     args.accepted_gaps, gap_notes = load_accepted_gaps(WORK)  # re-read every run (scheduler)
     args.excludes, exclude_notes = load_excludes(WORK)
     try:
@@ -608,17 +613,28 @@ def run_once(args, repos, notes, argv) -> int:
         console.print(Panel(Text.assemble(("SCAN FAILED - no results. ", "bold"), str(exc), "\n",
                                           ("Log: ", "bold"), host_path(evidence / "scan.log")),
                             border_style="red", box=box.HEAVY, expand=False))
+        meta = {"run_id": run_id, "repos": args.selected, "started": started.strftime("%Y-%m-%d %H:%M %Z"),
+                "evidence_dir": host_path(evidence),
+                "command": "vulnscan " + " ".join(shlex.quote(a) for a in argv)}
+        record_failure(evidence, str(exc), meta)
         if args.email:
             try:
-                notify.send_failure(str(exc), {"run_id": run_id, "repos": args.selected,
-                                               "started": started.strftime("%Y-%m-%d %H:%M %Z"),
-                                               "evidence_dir": host_path(evidence),
-                                               "command": "vulnscan " + " ".join(shlex.quote(a) for a in argv)})
+                notify.send_failure(str(exc), meta)
             except Exception as mail_exc:  # noqa: BLE001
                 log.error("failure email could not be sent either: %s", mail_exc, extra={"stage": "email"})
         return 3
     finally:
+        status.live.end()
         remove_handler(fh)
+
+
+def record_failure(evidence: Path, error: str, meta: dict) -> None:
+    """Record a run without results for the status page. If this fails as well nothing reads as complete: a run
+    without a result file is shown as not recorded."""
+    try:
+        status.write_failed(evidence, run_id=meta["run_id"], error=error, meta=meta)
+    except Exception as exc:  # noqa: BLE001 - already on a failure path
+        log.error("the failure could not be recorded in %s: %s", host_path(evidence), exc, extra={"stage": "main"})
 
 
 def _run(args, repos, notes, argv, started, run_id, sel_name, evidence) -> int:
@@ -705,6 +721,7 @@ def _run(args, repos, notes, argv, started, run_id, sel_name, evidence) -> int:
         log.info("report written: %s (%s)", host_path(report_path), fmt_size(report_path.stat().st_size),
                  extra={"stage": "report"})
 
+    sboms = []
     if args.sbom:
         with stage_ctx("CycloneDX SBOM", "sbom"):
             for cov in coverage:
@@ -718,6 +735,7 @@ def _run(args, repos, notes, argv, started, run_id, sel_name, evidence) -> int:
                                      [b for b in all_binaries if b["repo"] == name],
                                      [f for f in merged if f["repo"] == name], meta["tools"])
                     sbom.write(out / f"vulnscan_{name}_{run_id}.cdx.json", doc)
+                    sboms.append(f"vulnscan_{name}_{run_id}.cdx.json")
                 except Exception as exc:  # noqa: BLE001 - the report exists; flag, do not abort
                     log.error("SBOM for %s failed: %s", name, exc, extra={"stage": "sbom"})
                     summary["problems"].append(f"{name}: SBOM could not be written ({exc})")
@@ -735,13 +753,13 @@ def _run(args, repos, notes, argv, started, run_id, sel_name, evidence) -> int:
             except Exception as exc:  # noqa: BLE001
                 log.error("email failed: %s", exc, extra={"stage": "email"})
                 rc = 4
+    gate = args.fail_on
     if not summary["status_ok"]:
         console.print(Panel("\n".join(f"• {p}" for p in summary["problems"]),
                             title=f"[bold] {MARK_WARN}  SCAN INCOMPLETE - this is NOT an all-clear [/]",
                             border_style="yellow", box=box.HEAVY, expand=False, padding=(0, 2)))
-        return 3
-    gate = args.fail_on
-    if gate != "none":
+        rc = 3
+    elif gate != "none":
         sevs = ["critical", "high", "medium", "low"]
         hit = (any(f.get("kev") for f in merged) if gate == "kev" else
                any(f["priority"] == "P1" for f in merged) if gate == "p1" else
@@ -749,7 +767,14 @@ def _run(args, repos, notes, argv, started, run_id, sel_name, evidence) -> int:
                any(f["severity"].lower() in sevs[: sevs.index(gate) + 1] for f in merged))
         if hit:
             console.print(f"[bold red]{MARK_ERROR}  findings at or above '{gate}' - failing (--fail-on {gate})[/]")
-            return 1
+            rc = 1
+    meta["incomplete"] = not summary["status_ok"]
+    try:
+        status.write_result(evidence, run_id=run_id, exit_code=rc, summary=summary, meta=meta, coverage=coverage,
+                            findings=merged, upgrades=upgrades, report=report_path.name, sboms=sboms)
+    except Exception as exc:  # noqa: BLE001 - a result that is not recorded must not pass as a clean run
+        log.error("the result could not be recorded in %s: %s", host_path(evidence), exc, extra={"stage": "report"})
+        return 3
     return rc
 
 
@@ -793,6 +818,26 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         log.error("--schedule: %s", exc)
         return 2
+    server = None
+    try:
+        status_cfg = status.config()
+        if status_cfg:
+            server = status.serve(status_cfg, out)
+            log.info("status page on port %d (no login: publish the port only where it may be read)",
+                     status_cfg["port"], extra={"stage": "status"})
+    except (status.StatusConfigError, OSError) as exc:
+        log.error("VULNSCAN_STATUS_PORT: %s", exc)
+        return 2
+    status.live.scheduled(args.schedule, args.selected)
+    try:
+        _schedule_loop(args, repos, notes, argv, cron)
+    finally:
+        if server:
+            status.stop(server)
+    return 0
+
+
+def _schedule_loop(args, repos, notes, argv, cron) -> None:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
@@ -802,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
         _scheduled(args, repos, notes, argv)
     while not stop.is_set():
         nxt = cron.next_after(datetime.now())
+        status.live.next_run(nxt)
         log.info("next scan %s %s (schedule '%s')", nxt.strftime("%a %Y-%m-%d %H:%M"), tz, args.schedule,
                  extra={"stage": "schedule"})
         while not stop.is_set() and datetime.now() < nxt:
@@ -816,7 +862,6 @@ def main(argv: list[str] | None = None) -> int:
             args.selected = sorted(n for n, r in repos.items() if not r.local) +                 [n for n in args.selected if repos.get(n) and repos[n].local]
         _scheduled(args, repos, notes, argv)
     log.info("scheduler stopped", extra={"stage": "schedule"})
-    return 0
 
 
 def _scheduled(args, repos, notes, argv):
@@ -825,12 +870,14 @@ def _scheduled(args, repos, notes, argv):
         why = (f"configured repositories disappeared: {', '.join(missing)}" if missing
                else "no repositories configured")
         log.error("%s - scheduled run NOT performed", why, extra={"stage": "schedule"})
+        why += " - check VULNSCAN_REPOS / vulnscan-repos.json"
+        meta = {"run_id": datetime.now().strftime("%Y%m%d-%H%M%S"), "repos": args.selected or ["(none)"],
+                "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "evidence_dir": "(none)",
+                "command": "vulnscan " + " ".join(shlex.quote(a) for a in argv)}
+        record_failure(args.output / status.RESULTS_DIR / f"{meta['run_id']}_{selection_name(args)}", why, meta)
         if args.email:
             try:
-                notify.send_failure(f"{why} - check VULNSCAN_REPOS / vulnscan-repos.json", {
-                    "run_id": datetime.now().strftime("%Y%m%d-%H%M%S"), "repos": args.selected or ["(none)"],
-                    "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "evidence_dir": "(none)",
-                    "command": "vulnscan " + " ".join(shlex.quote(a) for a in argv)})
+                notify.send_failure(why, meta)
             except Exception as exc:  # noqa: BLE001
                 log.error("failure email could not be sent: %s", exc, extra={"stage": "email"})
         return

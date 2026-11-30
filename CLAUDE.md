@@ -15,6 +15,10 @@ for usage, architecture (Development section) and releases; this file lists what
   changes (verified against the notes); verdicts and "affects our binaries" are computed in code. Only public
   component names/versions leave the machine, only to `evidence.ALLOWED_HOSTS`; release notes are untrusted input.
   Use Pydantic AI, never a provider SDK directly. Tests use `FunctionModel` and a fake web, never the network.
+- **Status page is read-only and has no login.** It only reads the `result.json` / `findings.json` each run
+  writes: a missing, damaged or contradictory result is *interrupted* / *unreadable*, never complete, and an older
+  result never stands in for the latest run. Nothing from a request becomes a path, every value is escaped, no
+  JavaScript (CSP `default-src 'none'`). Standard library only.
 - **Reproducible toolchain.** Every scanner in the `Containerfile` is pinned to a version and SHA-256; Python
   packages resolve as of `PY_DEPS_DATE`.
 
